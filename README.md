@@ -5,6 +5,7 @@
 > Real-time DeepSeek API balance, usage, and cache hit rate — on your Android home screen
 
 <img width="770" alt="screenshot" src="https://github.com/user-attachments/assets/5c60f054-412c-47bd-9581-7750d9c192fa" />
+<img width="766" height="428" alt="image" src="https://github.com/user-attachments/assets/968dd095-80e8-4afb-8e36-dc7a74a58ddf" />
 
 ## English
 
