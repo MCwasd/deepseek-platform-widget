@@ -16,6 +16,23 @@ data class ModelData(
     val monthlyTokens: Long = 0
 )
 
+/**
+ * 增值服务（Search/Fetch、文件解析/OCR、TTS、ASR）的今日汇总。
+ * 平台按 function_series 返回，unit 为 call/page/character/second。
+ */
+data class ToolSummary(
+    val todayCost: Double = 0.0,
+    val monthCost: Double = 0.0,
+    val callCount: Long = 0,
+    val pageCount: Long = 0,
+    val charCount: Long = 0,
+    val secondCount: Long = 0
+) {
+    /** 是否有任何工具用量 */
+    val hasData: Boolean
+        get() = callCount > 0 || pageCount > 0 || charCount > 0 || secondCount > 0 || todayCost > 0.0 || monthCost > 0.0
+}
+
 data class WidgetDisplayData(
     val isAvailable: Boolean = false,
     val balance: String = "0.00",
@@ -26,6 +43,7 @@ data class WidgetDisplayData(
     val flashData: ModelData = ModelData(),
     val visionData: ModelData = ModelData(),
     val proData: ModelData = ModelData(),
+    val tools: ToolSummary = ToolSummary(),
     val updatedAt: Long = 0L,
     val error: String? = null
 ) {
@@ -45,6 +63,27 @@ data class WidgetDisplayData(
 
     val formattedMonthTokens: String
         get() = formatTokenCount(monthlyTokens)
+
+    /** 工具费用：小于 0.01 时保留 3 位小数，避免“有用量但显示 ¥0.00”。 */
+    val formattedToolCost: String
+        get() {
+            val c = tools.todayCost
+            return when {
+                c <= 0.0 -> "¥0"
+                c < 0.01 -> "¥%.3f".format(c)
+                else -> "¥%.2f".format(c)
+            }
+        }
+
+    val formattedToolSeconds: String
+        get() {
+            val s = tools.secondCount
+            return when {
+                s <= 0L -> "0s"
+                s < 60 -> "${s}s"
+                else -> "%.1fm".format(s / 60.0)
+            }
+        }
 
     val formattedAvailableTokens: String
         get() = formatTokenCount(totalAvailableTokens)

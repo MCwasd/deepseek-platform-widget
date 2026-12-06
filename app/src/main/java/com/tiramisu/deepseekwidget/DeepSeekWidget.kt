@@ -23,21 +23,36 @@ class DeepSeekWidget : AppWidgetProvider() {
         const val DISPLAY_PREFS = "deepseek_widget_display"
         private const val KEY_CACHED = "cached_text"
         private const val KEY_CACHED_DATA = "cached_data"
-        private const val KEY_MODEL_INDEX = "model_index" // 0=Flash 1=Flash Vision Exp 2=Pro
+        private const val KEY_MODEL_INDEX = "model_index" // v2: 0=Flash 1=Pro 2=工具
         private const val KEY_MODEL_PRO = "model_pro" // 旧版布尔开关，迁移用
+        private const val KEY_MODEL_SCHEME = "model_index_scheme"
+        private const val MODEL_SCHEME = 2
         const val MODEL_COUNT = 3
         fun modelLabel(index: Int): String = when (index) {
-            2 -> "Pro ›"
-            1 -> "Vision Exp ›"
+            2 -> "工具 ›"
+            1 -> "Pro ›"
             else -> "Flash ›"
         }
-        /** 读取下半区模型选择；旧版 model_pro 布尔值自动迁移为索引。 */
+        /** 读取下半区选择；旧三态（Flash/Vision/Pro）迁移到新三态（Flash/Pro/工具）。 */
         fun getModelIndex(c: Context): Int {
             val p = prefs(c)
-            if (p.contains(KEY_MODEL_INDEX)) return p.getInt(KEY_MODEL_INDEX, 0)
-            val legacy = if (p.getBoolean(KEY_MODEL_PRO, false)) 2 else 0
-            p.edit().putInt(KEY_MODEL_INDEX, legacy).remove(KEY_MODEL_PRO).apply()
-            return legacy
+            if (p.getInt(KEY_MODEL_SCHEME, 0) >= MODEL_SCHEME && p.contains(KEY_MODEL_INDEX)) {
+                return p.getInt(KEY_MODEL_INDEX, 0).coerceIn(0, MODEL_COUNT - 1)
+            }
+            val legacy = if (p.contains(KEY_MODEL_INDEX)) {
+                p.getInt(KEY_MODEL_INDEX, 0)
+            } else {
+                if (p.getBoolean(KEY_MODEL_PRO, false)) 2 else 0
+            }
+            // 旧 1=Vision（已并入 Flash）→ 0；旧 2=Pro → 1；旧 0 保持
+            val migrated = when (legacy) {
+                2 -> 1
+                1 -> 0
+                else -> 0
+            }
+            p.edit().putInt(KEY_MODEL_INDEX, migrated).putInt(KEY_MODEL_SCHEME, MODEL_SCHEME)
+                .remove(KEY_MODEL_PRO).apply()
+            return migrated
         }
         fun setModelIndex(c: Context, index: Int) {
             prefs(c).edit().putInt(KEY_MODEL_INDEX, ((index % MODEL_COUNT) + MODEL_COUNT) % MODEL_COUNT).apply()
@@ -60,7 +75,7 @@ class DeepSeekWidget : AppWidgetProvider() {
         fun getAuthToken(c:Context):String?=getTokenFromAccount(c)?:getApiKey(c)
         private fun refreshPi(c:Context)=PendingIntent.getBroadcast(c,0,Intent(c,DeepSeekWidget::class.java).apply{action=ACTION_REFRESH},PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         private fun modelPi(c:Context)=PendingIntent.getBroadcast(c,1,Intent(c,DeepSeekWidget::class.java).apply{action=ACTION_MODEL_TOGGLE},PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-        private fun serialize(d:WidgetDisplayData)=listOf(d.balance,d.todayCost,d.monthlyCost,d.monthlyTokens,d.updatedAt,d.flashData.totalTokens,d.flashData.cacheHitRate,d.flashData.cost,d.flashData.requests,d.proData.totalTokens,d.proData.cacheHitRate,d.proData.cost,d.proData.requests,d.error?:"",d.flashData.monthlyTokens,d.proData.monthlyTokens,d.visionData.totalTokens,d.visionData.cacheHitRate,d.visionData.cost,d.visionData.requests,d.visionData.monthlyTokens).joinToString("|")
+        private fun serialize(d:WidgetDisplayData)=listOf(d.balance,d.todayCost,d.monthlyCost,d.monthlyTokens,d.updatedAt,d.flashData.totalTokens,d.flashData.cacheHitRate,d.flashData.cost,d.flashData.requests,d.proData.totalTokens,d.proData.cacheHitRate,d.proData.cost,d.proData.requests,d.error?:"",d.flashData.monthlyTokens,d.proData.monthlyTokens,d.visionData.totalTokens,d.visionData.cacheHitRate,d.visionData.cost,d.visionData.requests,d.visionData.monthlyTokens,d.tools.todayCost,d.tools.monthCost,d.tools.callCount,d.tools.pageCount,d.tools.charCount,d.tools.secondCount).joinToString("|")
         private fun deserialize(raw:String?):WidgetDisplayData? {
             return try {
                 val p = raw?.split("|") ?: return null
@@ -69,10 +84,31 @@ class DeepSeekWidget : AppWidgetProvider() {
                     flashData = ModelData(p[5].toLong(), p[6], p[7], p[8].toLong(), p.getOrNull(14)?.toLongOrNull() ?: 0L),
                     proData = ModelData(p[9].toLong(), p[10], p[11], p[12].toLong(), p.getOrNull(15)?.toLongOrNull() ?: 0L),
                     visionData = ModelData(p.getOrNull(16)?.toLongOrNull() ?: 0L, p.getOrNull(17) ?: "--", p.getOrNull(18) ?: "0.00", p.getOrNull(19)?.toLongOrNull() ?: 0L, p.getOrNull(20)?.toLongOrNull() ?: 0L),
+                    tools = ToolSummary(
+                        todayCost = p.getOrNull(21)?.toDoubleOrNull() ?: 0.0,
+                        monthCost = p.getOrNull(22)?.toDoubleOrNull() ?: 0.0,
+                        callCount = p.getOrNull(23)?.toLongOrNull() ?: 0L,
+                        pageCount = p.getOrNull(24)?.toLongOrNull() ?: 0L,
+                        charCount = p.getOrNull(25)?.toLongOrNull() ?: 0L,
+                        secondCount = p.getOrNull(26)?.toLongOrNull() ?: 0L
+                    ),
                     error = p[13].ifBlank { null })
             } catch (_: Exception) { null }
         }
-        private fun render(v:RemoteViews,d:WidgetDisplayData,display:String,index:Int,status:String="") { v.setTextViewText(R.id.tv_title,"DeepSeek");v.setTextViewText(R.id.tv_updated,if(d.updatedAt>0)d.formattedUpdatedTime else "--:--");v.setTextViewText(R.id.tv_refresh_status,status);v.setTextViewText(R.id.tv_balance_value,display);v.setTextViewText(R.id.tv_today_value,d.formattedTodayCost);v.setTextViewText(R.id.tv_month_value,d.formattedMonthCost);v.setTextColor(R.id.tv_title,BLUE);v.setTextColor(R.id.tv_balance_value,BLUE_DARK);v.setTextColor(R.id.tv_today_value,BLUE_DARK);v.setTextColor(R.id.tv_month_value,BLUE_DARK);val m=d.modelData(index);v.setTextViewText(R.id.tv_model,modelLabel(index));v.setTextViewText(R.id.tv_tokens,WidgetDisplayData.formatTokenCount(m.totalTokens));v.setTextViewText(R.id.tv_requests,m.requests.toString());v.setTextViewText(R.id.tv_month_tokens,WidgetDisplayData.formatTokenCount(m.monthlyTokens));v.setTextViewText(R.id.tv_cache,if(m.cacheHitRate=="--")"--" else "${m.cacheHitRate}%");v.setTextViewText(R.id.tv_model_cost,"¥${m.cost}");v.setTextColor(R.id.tv_model_cost,0xFFD39B2C.toInt());val x=m.cacheHitRate.toDoubleOrNull();v.setTextColor(R.id.tv_cache,when{ x==null->0xFF687386.toInt();x>=90->0xFF198754.toInt();x>=80->0xFFE09F00.toInt();else->0xFFD93025.toInt()}) }
+        private fun render(v:RemoteViews,d:WidgetDisplayData,display:String,index:Int,status:String="") {
+            v.setTextViewText(R.id.tv_title,"DeepSeek");v.setTextViewText(R.id.tv_updated,if(d.updatedAt>0)d.formattedUpdatedTime else "--:--");v.setTextViewText(R.id.tv_refresh_status,status);v.setTextViewText(R.id.tv_balance_value,display);v.setTextViewText(R.id.tv_today_value,d.formattedTodayCost);v.setTextViewText(R.id.tv_month_value,d.formattedMonthCost);v.setTextColor(R.id.tv_title,BLUE);v.setTextColor(R.id.tv_balance_value,BLUE_DARK);v.setTextColor(R.id.tv_today_value,BLUE_DARK);v.setTextColor(R.id.tv_month_value,BLUE_DARK)
+            if(index==2){
+                v.setTextViewText(R.id.tv_model,"工具 ›")
+                v.setTextViewText(R.id.tv_tokens,WidgetDisplayData.formatTokenCount(d.tools.callCount))
+                v.setTextViewText(R.id.tv_cache,WidgetDisplayData.formatTokenCount(d.tools.pageCount))
+                v.setTextViewText(R.id.tv_model_cost,d.formattedToolCost)
+                v.setTextViewText(R.id.tv_requests,WidgetDisplayData.formatTokenCount(d.tools.charCount))
+                v.setTextViewText(R.id.tv_month_tokens,d.formattedToolSeconds)
+                v.setTextViewText(R.id.tv_label_1,"调用次数");v.setTextViewText(R.id.tv_label_2,"计费页数");v.setTextViewText(R.id.tv_label_3,"工具费用");v.setTextViewText(R.id.tv_label_4,"计费字数");v.setTextViewText(R.id.tv_label_5,"计费时长")
+                v.setTextColor(R.id.tv_tokens,BLUE_DARK);v.setTextColor(R.id.tv_cache,BLUE_DARK);v.setTextColor(R.id.tv_requests,BLUE_DARK);v.setTextColor(R.id.tv_month_tokens,BLUE_DARK);v.setTextColor(R.id.tv_model_cost,0xFFD39B2C.toInt())
+                return
+            }
+            val m=d.modelData(index);v.setTextViewText(R.id.tv_model,modelLabel(index));v.setTextViewText(R.id.tv_tokens,WidgetDisplayData.formatTokenCount(m.totalTokens));v.setTextViewText(R.id.tv_requests,m.requests.toString());v.setTextViewText(R.id.tv_month_tokens,WidgetDisplayData.formatTokenCount(m.monthlyTokens));v.setTextViewText(R.id.tv_cache,if(m.cacheHitRate=="--") "--" else "${m.cacheHitRate}%");v.setTextViewText(R.id.tv_model_cost,"¥${m.cost}");v.setTextColor(R.id.tv_model_cost,0xFFD39B2C.toInt());v.setTextViewText(R.id.tv_label_1,"Token");v.setTextViewText(R.id.tv_label_2,"缓存率");v.setTextViewText(R.id.tv_label_3,"开销");v.setTextViewText(R.id.tv_label_4,"请求数");v.setTextViewText(R.id.tv_label_5,"月Token");val x=m.cacheHitRate.toDoubleOrNull();v.setTextColor(R.id.tv_cache,when{ x==null->0xFF687386.toInt();x>=90->0xFF198754.toInt();x>=80->0xFFE09F00.toInt();else->0xFFD93025.toInt()}) }
         fun updateWidgets(c:Context,d:WidgetDisplayData){val p=prefs(c);val display=if(d.error!=null)"⚠️ ${d.error}" else d.formattedBalance;p.edit().putString(KEY_CACHED,display).putString(KEY_CACHED_DATA,serialize(d)).apply();val idx=getModelIndex(c);val mgr=AppWidgetManager.getInstance(c);for(id in mgr.getAppWidgetIds(ComponentName(c,DeepSeekWidget::class.java))){val v=RemoteViews(c.packageName,R.layout.widget_layout);render(v,d,display,idx,"");v.setOnClickPendingIntent(R.id.widget_container,refreshPi(c));v.setOnClickPendingIntent(R.id.widget_summary_area,refreshPi(c));v.setOnClickPendingIntent(R.id.widget_model_area,modelPi(c));mgr.updateAppWidget(id,v)}}
         fun triggerRefresh(c:Context){val mgr=AppWidgetManager.getInstance(c);val p=prefs(c);val d=deserialize(p.getString(KEY_CACHED_DATA,null));for(id in mgr.getAppWidgetIds(ComponentName(c,DeepSeekWidget::class.java))){val v=RemoteViews(c.packageName,R.layout.widget_layout);if(d!=null)render(v,d,p.getString(KEY_CACHED,d.formattedBalance)?:d.formattedBalance,getModelIndex(c),"刷新中");v.setOnClickPendingIntent(R.id.widget_container,refreshPi(c));v.setOnClickPendingIntent(R.id.widget_summary_area,refreshPi(c));v.setOnClickPendingIntent(R.id.widget_model_area,modelPi(c));mgr.updateAppWidget(id,v)};WorkManager.getInstance(c).enqueue(OneTimeWorkRequestBuilder<WidgetUpdateWorker>().setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build())}
     }

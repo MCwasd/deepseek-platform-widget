@@ -95,6 +95,7 @@ class DeepSeekApiClient(
                 flashData = month.flash,
                 visionData = month.vision,
                 proData = month.pro,
+                tools = month.tools,
                 updatedAt = System.currentTimeMillis()
             )
         } catch (e: Exception) {
@@ -119,9 +120,12 @@ class DeepSeekApiClient(
             "%.2f".format(it.balance?.toDoubleOrNull() ?: 0.0)
         } ?: "0.00"
 
+        // 赠送余额（扣费优先）并入总余额展示
+        val bonus = biz.bonusWallets?.sumOf { it.balance?.toDoubleOrNull() ?: 0.0 } ?: 0.0
+        val totalBalance = (balance.toDoubleOrNull() ?: 0.0) + bonus
         val totalAvailableTokens = biz.totalAvailableTokenEstimation?.toLongOrNull() ?: 0L
 
-        return SummaryResult(balance, totalAvailableTokens)
+        return SummaryResult("%.2f".format(totalBalance), totalAvailableTokens)
     }
 
     // ─── 本月 + 今日用量（新 by_api_key 端点，时区感知）──────────
@@ -164,7 +168,8 @@ class DeepSeekApiClient(
         val monthTokens: Long = 0,
         val flash: ModelData = ModelData(),
         val vision: ModelData = ModelData(),
-        val pro: ModelData = ModelData()
+        val pro: ModelData = ModelData(),
+        val tools: ToolSummary = ToolSummary()
     )
 
     /** 把平台返回的模型名归一到展示桶，兼容 V4.1 的模型名合并与后续任何改名。 */
@@ -200,6 +205,15 @@ class DeepSeekApiClient(
         val todayTokensByModel = mutableMapOf<String, TokenBreakdown>()
         val todayCostByModel = mutableMapOf<String, Double>()
 
+        // 增值服务（function_series）：按 unit 汇总今日/本月用量；费用单独累计
+        var toolTodayCost = 0.0
+        var toolMonthCost = 0.0
+        var toolCallCount = 0L
+        var toolPageCount = 0L
+        var toolCharCount = 0L
+        var toolSecondCount = 0L
+        var toolSeriesCount = 0
+
         var amountError: String? = null
         var costError: String? = null
         var amountSeriesCount = 0
@@ -233,6 +247,28 @@ class DeepSeekApiClient(
                         }
                     }
                 }
+                // function_series：Search/Fetch(call)、文件解析/OCR(page)、TTS(character)、ASR(second)
+                val functionSeries = biz.functionSeries ?: emptyList()
+                toolSeriesCount += functionSeries.size
+                for (s in functionSeries) {
+                    val unit = s.unit?.lowercase() ?: "call"
+                    for (b in s.buckets ?: emptyList()) {
+                        val t = b.time ?: continue
+                        val count = b.usage?.functionCall?.toLongLoose() ?: 0L
+                        if (count <= 0L) continue
+                        val inMonth = t >= monthStart && t < queryEnd
+                        val inToday = t >= todayStart && t < todayEnd
+                        if (!inMonth && !inToday) continue
+                        if (inToday) {
+                            when (unit) {
+                                "page" -> toolPageCount += count
+                                "character" -> toolCharCount += count
+                                "second" -> toolSecondCount += count
+                                else -> toolCallCount += count
+                            }
+                        }
+                    }
+                }
             } catch (e: Exception) {
                 Log.w("DS_API", "amount failed [$chunkStart,$chunkEnd)", e)
                 if (amountError == null) amountError = e.message ?: "未知错误"
@@ -256,8 +292,10 @@ class DeepSeekApiClient(
                 val entry = blocks.firstOrNull { it.currency == "CNY" && spendOf(it) > 0.0 }
                     ?: blocks.firstOrNull { spendOf(it) > 0.0 }
                     ?: blocks.firstOrNull()
-                val costSeries = entry?.series.orEmpty() + entry?.functionSeries.orEmpty()
+                val costSeries = entry?.series.orEmpty()
+                val costFunctionSeries = entry?.functionSeries.orEmpty()
                 costSeriesCount += costSeries.size
+                toolSeriesCount += costFunctionSeries.size
                 for (s in costSeries) {
                     val bucket = bucketOf(s.model)
                     for (b in s.buckets ?: emptyList()) {
@@ -271,6 +309,15 @@ class DeepSeekApiClient(
                         }
                     }
                 }
+                // 工具费用不混入模型卡片，单独累计后并入总开销
+                for (s in costFunctionSeries) {
+                    for (b in s.buckets ?: emptyList()) {
+                        val t = b.time ?: continue
+                        val cost = b.cost?.toDoubleOrNull() ?: 0.0
+                        if (t >= monthStart && t < queryEnd) toolMonthCost += cost
+                        if (t >= todayStart && t < todayEnd) toolTodayCost += cost
+                    }
+                }
             } catch (e: Exception) {
                 Log.w("DS_API", "cost failed [$chunkStart,$chunkEnd)", e)
                 if (costError == null) costError = e.message ?: "未知错误"
@@ -281,12 +328,12 @@ class DeepSeekApiClient(
         if (amountError != null && costError != null) {
             throw Exception("用量接口失败: amount[$amountError] cost[$costError]")
         }
-        if (amountSeriesCount == 0 && costSeriesCount == 0) {
+        if (amountSeriesCount == 0 && costSeriesCount == 0 && toolSeriesCount == 0) {
             throw Exception("用量接口返回空数据(series 为空; 查询 $monthStart~$queryEnd, tz=$tzOffsetSec)，请反馈")
         }
 
         val monthTokensAll = monthTokensByModel.values.sumOf { it.totalTokens }
-        val monthCostAll = monthCostByModel.values.sum()
+        val monthCostAll = monthCostByModel.values.sum() + toolMonthCost
 
         val flashToday = todayTokensByModel[BUCKET_FLASH] ?: TokenBreakdown()
         val visionToday = todayTokensByModel[BUCKET_VISION] ?: TokenBreakdown()
@@ -295,8 +342,8 @@ class DeepSeekApiClient(
         val visionMonthTk = monthTokensByModel[BUCKET_VISION]?.totalTokens ?: 0L
         val proMonthTk = monthTokensByModel[BUCKET_PRO]?.totalTokens ?: 0L
 
-        // 今日总额：对全部模型（含 OTHER）求和，不再只认三个旧模型名
-        val todayCostTotal = todayCostByModel.values.sum()
+        // 今日总额：模型（含 OTHER）+ 工具费用
+        val todayCostTotal = todayCostByModel.values.sum() + toolTodayCost
 
         // Flash / Flash Vision Exp / Pro 卡片仍显示“今日”数据（与旧版行为一致）
         val flashModel = ModelData(
@@ -331,7 +378,15 @@ class DeepSeekApiClient(
             monthTokens = monthTokensAll,
             flash = flashModel,
             vision = visionModel,
-            pro = proModel
+            pro = proModel,
+            tools = ToolSummary(
+                todayCost = toolTodayCost,
+                monthCost = toolMonthCost,
+                callCount = toolCallCount,
+                pageCount = toolPageCount,
+                charCount = toolCharCount,
+                secondCount = toolSecondCount
+            )
         )
     }
 
@@ -355,7 +410,7 @@ class DeepSeekApiClient(
         val sb = StringBuilder()
         val nowMs = System.currentTimeMillis()
         val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-        sb.append("DeepSeekWidget v1.2.3 diag\n")
+        sb.append("DeepSeekWidget v1.2.4 diag\n")
         sb.append("tz=").append(usageTimeZone.id)
             .append(" offsetSec=").append(usageTimeZone.getOffset(nowMs) / 1000)
             .append(" now=").append(fmt.format(java.util.Date(nowMs))).append('\n')
@@ -497,13 +552,17 @@ data class UsageByKeyAmountBiz(
     val end: Long? = null,
     val bucket: Long? = null,
     val models: List<String>? = null,
-    val series: List<UsageByKeySeries>? = null
+    @SerializedName("functions") val functions: List<String>? = null,
+    val series: List<UsageByKeySeries>? = null,
+    @SerializedName("function_series") val functionSeries: List<UsageByKeySeries>? = null
 )
 
 data class UsageByKeySeries(
     // 实际是对象（含 tracking_id/name 等元信息），不是字符串；本应用只按 model 汇总，忽略内容
     @SerializedName("api_key") val apiKey: JsonElement? = null,
     val model: String? = null,
+    // function_series 专用：call / page / character / second
+    val unit: String? = null,
     val buckets: List<UsageBucket>? = null
 )
 
@@ -541,6 +600,7 @@ data class UsageByKeyCostBiz(
     val end: Long? = null,
     val bucket: Long? = null,
     val models: List<String>? = null,
+    @SerializedName("functions") val functions: List<String>? = null,
     val data: List<UsageCostCurrency>? = null
 )
 
@@ -555,6 +615,7 @@ data class UsageByKeyCostSeries(
     // 实际是对象（含 tracking_id/name 等元信息），不是字符串；本应用只按 model 汇总，忽略内容
     @SerializedName("api_key") val apiKey: JsonElement? = null,
     val model: String? = null,
+    val unit: String? = null,
     val buckets: List<CostBucket>? = null
 )
 
