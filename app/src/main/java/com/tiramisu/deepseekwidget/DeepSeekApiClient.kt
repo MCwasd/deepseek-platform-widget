@@ -41,6 +41,9 @@ class DeepSeekApiClient(
         private const val AMOUNT_URL = "$PLATFORM_BASE/api/v0/usage/by_api_key/amount"
         private const val COST_URL = "$PLATFORM_BASE/api/v0/usage/by_api_key/cost"
         private const val TIMEOUT_SECONDS = 15L
+        // 平台用量页单次最多查询 30 天（2026-12 起服务端对 31 天区间返回空 series）；
+        // 超长区间一律切成 ≤30 天窗口
+        private const val MAX_USAGE_WINDOW_SEC = 30L * 24 * 3600
 
         // 模型名归一化（2026-10）：V4.1 起平台把旧模型名合并
         //   deepseek-v4-flash / deepseek-v4-flash-vision-exp / deepseek-chat ... → deepseek-flash
@@ -67,9 +70,14 @@ class DeepSeekApiClient(
         .header("Accept", "application/json")
         .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
         .header("x-client-platform", "web")
-        .header("x-client-version", "1.0.0")
+        .header("x-client-version", "1.0.1")
+        .header("x-client-bundle-id", "com.deepseek.chat")
+        .header("x-client-locale", "zh_CN")
         .header("x-app-version", "1.0.0")
         .header("x-client-timezone-offset", tzOffsetMinutes.toString())
+        .header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+        .header("Referer", "https://platform.deepseek.com/usage")
+        .header("Origin", "https://platform.deepseek.com")
         .build()
 
     fun fetchAll(): WidgetDisplayData {
@@ -178,9 +186,13 @@ class DeepSeekApiClient(
 
         val tzOffsetSec = usageTimeZone.getOffset(System.currentTimeMillis()) / 1000
         val monthStart = midnightEpochSec(year, month, 1)
-        val monthEnd = rollMonthEnd(year, month)
+        val nextMonthStart = rollMonthEnd(year, month)
         val todayStart = midnightEpochSec(year, month, day)
         val todayEnd = rollDayEnd(year, month, day)
+        // 与平台用量页一致：本月区间 end 截到「明天 0 点」，不查询未来时间。
+        // 2026-12 起服务端对超过 30 天的区间直接返回空 series（12 月有 31 天），
+        // 旧版把 end 设成「下月 1 日」，于是整个 12 月都报“用量接口返回空数据”。
+        val queryEnd = minOf(nextMonthStart, todayEnd)
 
         // Aggregate per model: month-wide + today-only
         val monthTokensByModel = mutableMapOf<String, TokenBreakdown>()
@@ -188,83 +200,89 @@ class DeepSeekApiClient(
         val todayTokensByModel = mutableMapOf<String, TokenBreakdown>()
         val todayCostByModel = mutableMapOf<String, Double>()
 
-        // usage/amount: token counts per model (all API keys summed)
         var amountError: String? = null
         var costError: String? = null
         var amountSeriesCount = 0
         var costSeriesCount = 0
-        try {
-            val body = execute("$AMOUNT_URL?start=$monthStart&end=$monthEnd&tz=$tzOffsetSec")
-            Log.d("DS_AMOUNT", body.take(2000))
-            val resp = gson.fromJson(body, UsageByKeyAmountResponse::class.java)
-            if (resp.code != 0) throw Exception("code=${resp.code} ${resp.msg}")
-            val data = resp.data ?: throw Exception("data 为空: ${body.take(200)}")
-            if (data.bizCode != 0) throw Exception("biz_code=${data.bizCode} ${data.bizMsg}")
-            val biz = data.bizData ?: throw Exception("biz_data 为空: ${body.take(200)}")
-            val series = biz.series ?: emptyList()
-            amountSeriesCount = series.size
-            for (s in series) {
-                val bucket = bucketOf(s.model)
-                for (b in s.buckets ?: emptyList()) {
-                    val t = b.time ?: continue
-                    val u = b.usage ?: continue
-                    if (t >= monthStart && t < monthEnd) {
-                        val bd = monthTokensByModel.getOrPut(bucket) { TokenBreakdown() }
-                        monthTokensByModel[bucket] = bd.add(u)
+
+        // 区间按 ≤30 天切片；任何一个月（含 31 天月份、跨年）都不会超限
+        for ((chunkStart, chunkEnd) in splitIntoWindows(monthStart, queryEnd)) {
+            // usage/amount: token counts per model (all API keys summed)
+            try {
+                val body = execute("$AMOUNT_URL?start=$chunkStart&end=$chunkEnd&tz=$tzOffsetSec")
+                Log.d("DS_AMOUNT", body.take(2000))
+                val resp = gson.fromJson(body, UsageByKeyAmountResponse::class.java)
+                if (resp.code != 0) throw Exception("code=${resp.code} ${resp.msg}")
+                val data = resp.data ?: throw Exception("data 为空: ${body.take(200)}")
+                if (data.bizCode != 0) throw Exception("biz_code=${data.bizCode} ${data.bizMsg}")
+                val biz = data.bizData ?: throw Exception("biz_data 为空: ${body.take(200)}")
+                val series = biz.series ?: emptyList()
+                amountSeriesCount += series.size
+                for (s in series) {
+                    val bucket = bucketOf(s.model)
+                    for (b in s.buckets ?: emptyList()) {
+                        val t = b.time ?: continue
+                        val u = b.usage ?: continue
+                        if (t >= monthStart && t < queryEnd) {
+                            val bd = monthTokensByModel.getOrPut(bucket) { TokenBreakdown() }
+                            monthTokensByModel[bucket] = bd.add(u)
+                        }
                         if (t >= todayStart && t < todayEnd) {
                             val td = todayTokensByModel.getOrPut(bucket) { TokenBreakdown() }
                             todayTokensByModel[bucket] = td.add(u)
                         }
                     }
                 }
+            } catch (e: Exception) {
+                Log.w("DS_API", "amount failed [$chunkStart,$chunkEnd)", e)
+                if (amountError == null) amountError = e.message ?: "未知错误"
             }
-        } catch (e: Exception) {
-            Log.w("DS_API", "amount failed", e)
-            amountError = e.message ?: "未知错误"
-        }
 
-        // usage/cost: per-model cost amounts in CNY (all API keys summed)
-        try {
-            val body = execute("$COST_URL?start=$monthStart&end=$monthEnd&tz=$tzOffsetSec")
-            Log.d("DS_COST", body.take(2000))
-            val resp = gson.fromJson(body, UsageByKeyCostResponse::class.java)
-            if (resp.code != 0) throw Exception("code=${resp.code} ${resp.msg}")
-            val data = resp.data ?: throw Exception("data 为空: ${body.take(200)}")
-            if (data.bizCode != 0) throw Exception("biz_code=${data.bizCode} ${data.bizMsg}")
-            val biz = data.bizData ?: throw Exception("biz_data 为空: ${body.take(200)}")
-            // 平台可能返回多个币种分组（CNY/USD）；优先选“有实际花费”的一组，避免取到空组导致费用全 0
-            val blocks = biz.data ?: emptyList()
-            fun spendOf(blk: UsageCostCurrency): Double = (blk.series ?: emptyList()).sumOf { s ->
-                (s.buckets ?: emptyList()).sumOf { b -> b.cost?.toDoubleOrNull() ?: 0.0 }
-            }
-            val entry = blocks.firstOrNull { it.currency == "CNY" && spendOf(it) > 0.0 }
-                ?: blocks.firstOrNull { spendOf(it) > 0.0 }
-                ?: blocks.firstOrNull()
-            costSeriesCount = entry?.series?.size ?: 0
-            for (s in entry?.series ?: emptyList()) {
-                val bucket = bucketOf(s.model)
-                for (b in s.buckets ?: emptyList()) {
-                    val t = b.time ?: continue
-                    val cost = b.cost?.toDoubleOrNull() ?: 0.0
-                    if (t >= monthStart && t < monthEnd) {
-                        monthCostByModel[bucket] = (monthCostByModel[bucket] ?: 0.0) + cost
+            // usage/cost: per-model cost amounts in CNY (all API keys summed)
+            try {
+                val body = execute("$COST_URL?start=$chunkStart&end=$chunkEnd&tz=$tzOffsetSec")
+                Log.d("DS_COST", body.take(2000))
+                val resp = gson.fromJson(body, UsageByKeyCostResponse::class.java)
+                if (resp.code != 0) throw Exception("code=${resp.code} ${resp.msg}")
+                val data = resp.data ?: throw Exception("data 为空: ${body.take(200)}")
+                if (data.bizCode != 0) throw Exception("biz_code=${data.bizCode} ${data.bizMsg}")
+                val biz = data.bizData ?: throw Exception("biz_data 为空: ${body.take(200)}")
+                // 平台可能返回多个币种分组（CNY/USD）；优先选“有实际花费”的一组，避免取到空组导致费用全 0
+                val blocks = biz.data ?: emptyList()
+                fun spendOf(blk: UsageCostCurrency): Double =
+                    (blk.series.orEmpty() + blk.functionSeries.orEmpty()).sumOf { s ->
+                        (s.buckets ?: emptyList()).sumOf { b -> b.cost?.toDoubleOrNull() ?: 0.0 }
+                    }
+                val entry = blocks.firstOrNull { it.currency == "CNY" && spendOf(it) > 0.0 }
+                    ?: blocks.firstOrNull { spendOf(it) > 0.0 }
+                    ?: blocks.firstOrNull()
+                val costSeries = entry?.series.orEmpty() + entry?.functionSeries.orEmpty()
+                costSeriesCount += costSeries.size
+                for (s in costSeries) {
+                    val bucket = bucketOf(s.model)
+                    for (b in s.buckets ?: emptyList()) {
+                        val t = b.time ?: continue
+                        val cost = b.cost?.toDoubleOrNull() ?: 0.0
+                        if (t >= monthStart && t < queryEnd) {
+                            monthCostByModel[bucket] = (monthCostByModel[bucket] ?: 0.0) + cost
+                        }
                         if (t >= todayStart && t < todayEnd) {
                             todayCostByModel[bucket] = (todayCostByModel[bucket] ?: 0.0) + cost
                         }
                     }
                 }
+            } catch (e: Exception) {
+                Log.w("DS_API", "cost failed [$chunkStart,$chunkEnd)", e)
+                if (costError == null) costError = e.message ?: "未知错误"
             }
-        } catch (e: Exception) {
-            Log.w("DS_API", "cost failed", e)
-            costError = e.message ?: "未知错误"
         }
 
         // 出错时不再静默归零：把真实原因透传到 widget 上
         if (amountError != null && costError != null) {
             throw Exception("用量接口失败: amount[$amountError] cost[$costError]")
         }
-        if (amountError == null && costError == null && amountSeriesCount == 0 && costSeriesCount == 0) {
-            throw Exception("用量接口返回空数据(series 为空)，请反馈")
+        if (amountSeriesCount == 0 && costSeriesCount == 0) {
+            throw Exception("用量接口返回空数据(series 为空; 查询 $monthStart~$queryEnd, tz=$tzOffsetSec)，请反馈")
         }
 
         val monthTokensAll = monthTokensByModel.values.sumOf { it.totalTokens }
@@ -317,6 +335,19 @@ class DeepSeekApiClient(
         )
     }
 
+    /** 把区间切成 ≤30 天的窗口（平台用量接口上限）；左闭右开，首尾相接不重叠。 */
+    private fun splitIntoWindows(start: Long, end: Long): List<Pair<Long, Long>> {
+        val windows = ArrayList<Pair<Long, Long>>()
+        var s = start
+        while (s < end) {
+            val e = minOf(s + MAX_USAGE_WINDOW_SEC, end)
+            windows.add(s to e)
+            s = e
+        }
+        if (windows.isEmpty()) windows.add(start to end)
+        return windows
+    }
+
     // ─── 诊断（问题反馈用）───────────────────────────────────
 
     /** 抓取原始响应片段 + 关键参数，供反馈问题时复制排查。 */
@@ -324,7 +355,7 @@ class DeepSeekApiClient(
         val sb = StringBuilder()
         val nowMs = System.currentTimeMillis()
         val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-        sb.append("DeepSeekWidget v1.2.2 diag\n")
+        sb.append("DeepSeekWidget v1.2.3 diag\n")
         sb.append("tz=").append(usageTimeZone.id)
             .append(" offsetSec=").append(usageTimeZone.getOffset(nowMs) / 1000)
             .append(" now=").append(fmt.format(java.util.Date(nowMs))).append('\n')
@@ -334,7 +365,7 @@ class DeepSeekApiClient(
         val d = now.get(Calendar.DAY_OF_MONTH)
         val tz = usageTimeZone.getOffset(nowMs) / 1000
         val monthStart = midnightEpochSec(y, m, 1)
-        val monthEnd = rollMonthEnd(y, m)
+        val monthEnd = minOf(rollMonthEnd(y, m), rollDayEnd(y, m, d))
         sb.append("month=[").append(monthStart).append(',').append(monthEnd).append(") ")
             .append("today=[").append(midnightEpochSec(y, m, d)).append(',')
             .append(rollDayEnd(y, m, d)).append(")\n")
@@ -486,7 +517,8 @@ data class UsageByKeyUsage(
     @SerializedName("PROMPT_CACHE_HIT_TOKEN") val cacheHitToken: String? = null,
     @SerializedName("PROMPT_CACHE_MISS_TOKEN") val cacheMissToken: String? = null,
     @SerializedName("RESPONSE_TOKEN") val responseToken: String? = null,
-    @SerializedName("REQUEST") val request: String? = null
+    @SerializedName("REQUEST") val request: String? = null,
+    @SerializedName("FUNCTION_CALL") val functionCall: String? = null
 )
 
 
@@ -514,7 +546,9 @@ data class UsageByKeyCostBiz(
 
 data class UsageCostCurrency(
     val currency: String? = null,
-    val series: List<UsageByKeyCostSeries>? = null
+    val series: List<UsageByKeyCostSeries>? = null,
+    // 2026-11 起平台把工具调用（function）费用单独放在 function_series，需一并计入
+    @SerializedName("function_series") val functionSeries: List<UsageByKeyCostSeries>? = null
 )
 
 data class UsageByKeyCostSeries(
