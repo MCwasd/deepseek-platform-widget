@@ -410,7 +410,7 @@ class DeepSeekApiClient(
         val sb = StringBuilder()
         val nowMs = System.currentTimeMillis()
         val fmt = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
-        sb.append("DeepSeekWidget v1.2.4 diag\n")
+        sb.append("DeepSeekWidget v1.2.5 diag\n")
         sb.append("tz=").append(usageTimeZone.id)
             .append(" offsetSec=").append(usageTimeZone.getOffset(nowMs) / 1000)
             .append(" now=").append(fmt.format(java.util.Date(nowMs))).append('\n')

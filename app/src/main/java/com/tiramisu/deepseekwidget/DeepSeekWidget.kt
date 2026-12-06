@@ -29,7 +29,7 @@ class DeepSeekWidget : AppWidgetProvider() {
         private const val MODEL_SCHEME = 2
         const val MODEL_COUNT = 3
         fun modelLabel(index: Int): String = when (index) {
-            2 -> "工具 ›"
+            2 -> "Tool ›"
             1 -> "Pro ›"
             else -> "Flash ›"
         }
@@ -98,13 +98,13 @@ class DeepSeekWidget : AppWidgetProvider() {
         private fun render(v:RemoteViews,d:WidgetDisplayData,display:String,index:Int,status:String="") {
             v.setTextViewText(R.id.tv_title,"DeepSeek");v.setTextViewText(R.id.tv_updated,if(d.updatedAt>0)d.formattedUpdatedTime else "--:--");v.setTextViewText(R.id.tv_refresh_status,status);v.setTextViewText(R.id.tv_balance_value,display);v.setTextViewText(R.id.tv_today_value,d.formattedTodayCost);v.setTextViewText(R.id.tv_month_value,d.formattedMonthCost);v.setTextColor(R.id.tv_title,BLUE);v.setTextColor(R.id.tv_balance_value,BLUE_DARK);v.setTextColor(R.id.tv_today_value,BLUE_DARK);v.setTextColor(R.id.tv_month_value,BLUE_DARK)
             if(index==2){
-                v.setTextViewText(R.id.tv_model,"工具 ›")
-                v.setTextViewText(R.id.tv_tokens,WidgetDisplayData.formatTokenCount(d.tools.callCount))
-                v.setTextViewText(R.id.tv_cache,WidgetDisplayData.formatTokenCount(d.tools.pageCount))
+                v.setTextViewText(R.id.tv_model,"Tool ›")
+                v.setTextViewText(R.id.tv_tokens,WidgetDisplayData.formatTokenCount(d.tools.callCount)+"次")
+                v.setTextViewText(R.id.tv_cache,WidgetDisplayData.formatTokenCount(d.tools.pageCount)+"页")
                 v.setTextViewText(R.id.tv_model_cost,d.formattedToolCost)
-                v.setTextViewText(R.id.tv_requests,WidgetDisplayData.formatTokenCount(d.tools.charCount))
+                v.setTextViewText(R.id.tv_requests,WidgetDisplayData.formatTokenCount(d.tools.charCount)+"字")
                 v.setTextViewText(R.id.tv_month_tokens,d.formattedToolSeconds)
-                v.setTextViewText(R.id.tv_label_1,"调用次数");v.setTextViewText(R.id.tv_label_2,"计费页数");v.setTextViewText(R.id.tv_label_3,"工具费用");v.setTextViewText(R.id.tv_label_4,"计费字数");v.setTextViewText(R.id.tv_label_5,"计费时长")
+                v.setTextViewText(R.id.tv_label_1,"网页搜索");v.setTextViewText(R.id.tv_label_2,"文件解析");v.setTextViewText(R.id.tv_label_3,"今日开销");v.setTextViewText(R.id.tv_label_4,"语音合成");v.setTextViewText(R.id.tv_label_5,"语音识别")
                 v.setTextColor(R.id.tv_tokens,BLUE_DARK);v.setTextColor(R.id.tv_cache,BLUE_DARK);v.setTextColor(R.id.tv_requests,BLUE_DARK);v.setTextColor(R.id.tv_month_tokens,BLUE_DARK);v.setTextColor(R.id.tv_model_cost,0xFFD39B2C.toInt())
                 return
             }

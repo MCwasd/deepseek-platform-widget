@@ -47,10 +47,9 @@ data class WidgetDisplayData(
     val updatedAt: Long = 0L,
     val error: String? = null
 ) {
-    /** 0=Flash 1=Flash Vision Exp 2=Pro（小组件下半区三态切换） */
+    /** 0=Flash 1=Pro（2=工具页，渲染时单独处理） */
     fun modelData(index: Int): ModelData = when (index) {
-        2 -> proData
-        1 -> visionData
+        1 -> proData
         else -> flashData
     }
     val formattedBalance: String get() = "¥$balance"
@@ -80,8 +79,9 @@ data class WidgetDisplayData(
             val s = tools.secondCount
             return when {
                 s <= 0L -> "0s"
-                s < 60 -> "${s}s"
-                else -> "%.1fm".format(s / 60.0)
+                s < 60L -> "${s}s"
+                s < 3600L -> if (s % 60L == 0L) "${s / 60}m" else "%.1fm".format(s / 60.0)
+                else -> if (s % 3600L == 0L) "${s / 3600}h" else "%.1fh".format(s / 3600.0)
             }
         }
 
